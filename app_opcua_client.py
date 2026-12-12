@@ -1,18 +1,20 @@
 """
 ===============================================================================
 Módulo:      app_opcua_client.py
-Descripción: Cliente OPC UA auxiliar que simula la temperatura ambiente de la
-             planta y supervisa los cambios de estado de Robot1 cada 0.5 s.
+Descripción: Cliente OPC UA que simula el sensor de temperatura
+             ambiente de la celda industrial y monitoriza el estado del Robot1 
+             avisando de los cambios de estado.
 Asignatura:  EOII
 Autores:     Marc Martí Ochaita, Ian Francisco Garcia Ruiz
-Fecha:       08-12-2026
+Fecha:       12-12-2026
 ===============================================================================
 """
 
 # Imports
-import argparse
-import math
 import time
+import random
+import argparse
+from asyncua import ua
 from asyncua.sync import Client
 
 # Variables globales
@@ -21,69 +23,100 @@ PUERTO_OPCUA = 4840
 ITERACIONES = 360
 PERIODO_MUESTREO_S = 0.5
 NAMESPACE_URI = "urn:freeopcua:python:server"
+RUTA_ENDPOINT = "/freeopcua/server/"
+
+# Variables iniciales
+TEMP_AMB_INICIAL = 21.0
+TEMP_AMB_MIN = 15.0
+TEMP_AMB_MAX = 35.0
+VARIACION_TEMP_MAX = 0.3
+PREFIJO_ALARMA = "ALARM_"
 
 
-# Función principal de escritura ambiental y lectura de Robot1
-def monitorizar_celda_opcua(
-    endpoint=f"opc.tcp://{HOST_LOCAL}:{PUERTO_OPCUA}/freeopcua/server/",
-    num_iter=ITERACIONES,
-):
-    estados_vistos = []
-    estado_anterior = None
+# Función principal del cliente OPC UA
+def run_opcua_client(port=PUERTO_OPCUA, num_iter=ITERACIONES):
+    url = f"opc.tcp://{HOST_LOCAL}:{port}{RUTA_ENDPOINT}"
+    estados_leidos = []
 
-    print(f"Conectando cliente OPC UA a {endpoint}...")
-    with Client(endpoint) as client:
+    # Crear y conectar cliente OPC UA al servidor
+    client = Client(url=url)
+    client.connect()
+    print(f"Cliente OPC UA conectado a {url}")
+
+    try:
         idx = client.get_namespace_index(NAMESPACE_URI)
-        objects = client.get_objects_node()
+        objects = client.nodes.objects
 
-        # Obtener referencias a los nodos del servidor OPC UA
-        nodo_temp_amb = objects.get_child([f"{idx}:PlantaIndustrial", f"{idx}:Temperatura"])
-        nodo_pos_x = objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_x"])
-        nodo_pos_y = objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_y"])
-        nodo_bat = objects.get_child([f"{idx}:Robot1", f"{idx}:Bateria"])
-        nodo_temp_mot = objects.get_child([f"{idx}:Robot1", f"{idx}:TempMotor"])
-        nodo_estado = objects.get_child([f"{idx}:Robot1", f"{idx}:Estado"])
+        var_temp_amb = objects.get_child(
+            [f"{idx}:PlantaIndustrial", f"{idx}:Temperatura"]
+        )
+        var_pos_x = objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_x"])
+        var_pos_y = objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_y"])
+        var_bateria = objects.get_child([f"{idx}:Robot1", f"{idx}:Bateria"])
+        var_temp_motor = objects.get_child([f"{idx}:Robot1", f"{idx}:TempMotor"])
+        var_estado = objects.get_child([f"{idx}:Robot1", f"{idx}:Estado"])
 
+        temp_ambiente = TEMP_AMB_INICIAL
+        estado_anterior = None
         contador = 0
-        try:
-            while num_iter == 0 or contador < num_iter:
-                # Simular temperatura ambiente (~21.0 - 24.0 °C) y escribirla
-                temp_ambiente = round(22.5 + 1.5 * math.sin(contador * 0.2), 2)
-                nodo_temp_amb.write_value(float(temp_ambiente))
 
-                # Leer variables de estado del robot
-                pos_x = nodo_pos_x.read_value()
-                pos_y = nodo_pos_y.read_value()
-                bat = nodo_bat.read_value()
-                temp_mot = nodo_temp_mot.read_value()
-                estado_actual = str(nodo_estado.read_value())
+        while num_iter == 0 or contador < num_iter:
+            contador += 1
 
-                estados_vistos.append(estado_actual)
+            # Simular y escribir temperatura ambiente en PlantaIndustrial
+            delta_temp = random.uniform(-VARIACION_TEMP_MAX, VARIACION_TEMP_MAX)
+            temp_ambiente = round(
+                max(TEMP_AMB_MIN, min(TEMP_AMB_MAX, temp_ambiente + delta_temp)), 2
+            )
+            var_temp_amb.write_value(ua.Variant(temp_ambiente, ua.VariantType.Double))
 
-                if estado_anterior is not None and estado_actual != estado_anterior:
-                    print(f"[CAMBIO ESTADO] Robot1: {estado_anterior} -> {estado_actual}")
-                estado_anterior = estado_actual
+            # Leer las cinco variables de Robot1
+            pos_x = var_pos_x.read_value()
+            pos_y = var_pos_y.read_value()
+            bateria = var_bateria.read_value()
+            temp_motor = var_temp_motor.read_value()
+            estado = var_estado.read_value()
+            estados_leidos.append(estado)
 
-                print(
-                    f"[OPC UA Cliente] T_amb={temp_ambiente}C | Robot1 pos=({pos_x}, {pos_y}) "
-                    f"bat={bat}% temp_motor={temp_mot}C estado={estado_actual}"
-                )
+            # Avisar si se ha producido un cambio de estado
+            if estado_anterior is not None and estado != estado_anterior:
+                print(f"Robot1: {estado_anterior} -> {estado}")
+            estado_anterior = estado
 
-                contador += 1
-                time.sleep(PERIODO_MUESTREO_S)
-        except KeyboardInterrupt:
-            print("\nCliente OPC UA detenido por el usuario.")
+            # Mostrar valores leídos y marcar si el estado corresponde a una alarma
+            marca_alarma = " [ALARMA]" if str(estado).startswith(PREFIJO_ALARMA) else ""
+            print(
+                f"Iter {contador} | Amb={temp_ambiente} °C | "
+                f"Pos=({pos_x:.2f}, {pos_y:.2f}) | Bat={bateria:.1f}% | "
+                f"TempMotor={temp_motor:.1f} °C | Estado={estado}{marca_alarma}"
+            )
 
-    return estados_vistos
+            time.sleep(PERIODO_MUESTREO_S)
+
+    except KeyboardInterrupt:
+        print("\nCliente OPC UA detenido por el usuario.")
+    finally:
+        # Desconectar del servidor OPC UA
+        client.disconnect()
+        print("Cliente OPC UA cerrado")
+
+    return estados_leidos
 
 
 # Main
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Cliente OPC UA (sensor ambiental y lectura Robot1)")
-    parser.add_argument("--port", type=int, default=PUERTO_OPCUA, help="Puerto del servidor OPC UA")
-    parser.add_argument("--num-iter", type=int, default=ITERACIONES, help="Número de ciclos (0 = sin fin)")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(
+        description="Cliente OPC UA de supervisión y sensor ambiental"
+    )
+    parser.add_argument(
+        "--port", type=int, default=PUERTO_OPCUA, help="Puerto OPC UA del servidor"
+    )
+    parser.add_argument(
+        "--num-iter",
+        type=int,
+        default=ITERACIONES,
+        help="Número de ciclos a ejecutar (0 = sin fin)",
+    )
 
-    url = f"opc.tcp://{HOST_LOCAL}:{args.port}/freeopcua/server/"
-    lista_estados = monitorizar_celda_opcua(endpoint=url, num_iter=args.num_iter)
-    print(f"Total de lecturas de estado registradas: {len(lista_estados)}")
+    args = parser.parse_args()
+    run_opcua_client(port=args.port, num_iter=args.num_iter)
