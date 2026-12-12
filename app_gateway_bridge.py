@@ -15,6 +15,7 @@ import socket
 import json
 import argparse
 import paho.mqtt.client as mqtt
+from asyncua.sync import Client as OpcUaClient
 
 # Variables globales
 HOST_LOCAL = "127.0.0.1"
@@ -27,6 +28,7 @@ ITERACIONES = 360
 BUFFER_UDP_BYTES = 4096
 KEEPALIVE_MQTT_S = 60
 TOPIC_MQTT_TELEMETRIA = "planta1/celda1/robots/telemetria"
+NAMESPACE_OPCUA_URI = "urn:freeopcua:python:server"
 ESTADO_SIN_EVALUAR = "SIN_EVALUAR"
 
 
@@ -79,56 +81,95 @@ class DataGatewayBridge:
         except Exception as e:
             print(f"¡¡¡AVISO!!! No hay conexión MQTT: {e}")
 
+        # Establecer conexión persistente con el servidor OPC UA
+        opcua_url = f"opc.tcp://{HOST_LOCAL}:{self.opcua_port}/freeopcua/server/"
+        client_opcua = None
+        opcua_conectado = False
+        nodos_robot = {}
+        try:
+            client_opcua = OpcUaClient(opcua_url)
+            client_opcua.connect()
+            idx = client_opcua.get_namespace_index(NAMESPACE_OPCUA_URI)
+            objects = client_opcua.get_objects_node()
+            nodos_robot = {
+                "pos_x": objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_x"]),
+                "pos_y": objects.get_child([f"{idx}:Robot1", f"{idx}:R1Pos_y"]),
+                "battery": objects.get_child([f"{idx}:Robot1", f"{idx}:Bateria"]),
+                "temp_motor": objects.get_child([f"{idx}:Robot1", f"{idx}:TempMotor"]),
+                "estado": objects.get_child([f"{idx}:Robot1", f"{idx}:Estado"]),
+            }
+            opcua_conectado = True
+            print(f"Conectado a OPC UA: {opcua_url}")
+        except Exception as e:
+            print(f"¡¡¡AVISO!!! No hay conexión OPC UA: {e}")
+
         contador = 0
 
-        while self.num_iter == 0 or contador < self.num_iter:
-            # Recibir JSON desde el sensor UDP
-            data, client = udp_socket.recvfrom(BUFFER_UDP_BYTES)
-            mensaje_texto = data.decode('utf-8')
-            trama = json.loads(mensaje_texto)
+        try:
+            while self.num_iter == 0 or contador < self.num_iter:
+                # Recibir JSON desde el sensor UDP
+                data, client = udp_socket.recvfrom(BUFFER_UDP_BYTES)
+                mensaje_texto = data.decode("utf-8")
+                trama = json.loads(mensaje_texto)
 
-            # Enviar datos al servidor TCP y esperar su respuesta
-            server_status = ESTADO_SIN_EVALUAR
-            if tcp_conectado:
-                try:
-                    tcp_socket.sendall((json.dumps(trama) + "\n").encode("utf-8"))
+                # Enviar datos al servidor TCP y esperar su respuesta
+                server_status = ESTADO_SIN_EVALUAR
+                if tcp_conectado:
+                    try:
+                        tcp_socket.sendall((json.dumps(trama) + "\n").encode("utf-8"))
 
-                    # Bloquear hasta recibir la línea completa con el veredicto
-                    linea_ack = tcp_lector.readline()
-                    if linea_ack:
-                        ack = json.loads(linea_ack)
-                        if ack.get("status") == "ACK":
-                            server_status = ack.get("server_status", ESTADO_SIN_EVALUAR)
-                    else:
-                        print("El servidor TCP cerró la conexión.")
+                        # Bloquear hasta recibir la línea completa con el veredicto
+                        linea_ack = tcp_lector.readline()
+                        if linea_ack:
+                            ack = json.loads(linea_ack)
+                            if ack.get("status") == "ACK":
+                                server_status = ack.get("server_status", ESTADO_SIN_EVALUAR)
+                        else:
+                            print("El servidor TCP cerró la conexión.")
+                            tcp_conectado = False
+                    except Exception as e:
+                        print(f"Error comunicando con TCP: {e}")
                         tcp_conectado = False
-                except Exception as e:
-                    print(f"Error comunicando con TCP: {e}")
-                    tcp_conectado = False
 
-            # Meter el estado evaluado a los datos
-            trama["server_status"] = server_status
-            print(f"Recibido de {client} -> estado={server_status}: {trama}")
+                # Meter el estado evaluado a los datos
+                trama["server_status"] = server_status
+                print(f"Recibido de {client} -> estado={server_status}: {trama}")
 
-            # Publicar datos en el topic MQTT con QoS 1
+                # Publicar datos en el topic MQTT con QoS 1
+                if mqtt_conectado:
+                    client_mqtt.publish(TOPIC_MQTT_TELEMETRIA, json.dumps(trama), qos=1)
+
+                # Escribir variables actualizadas de Robot1 en el servidor OPC UA
+                if opcua_conectado:
+                    try:
+                        nodos_robot["pos_x"].write_value(float(trama.get("pos_x", 0.0)))
+                        nodos_robot["pos_y"].write_value(float(trama.get("pos_y", 0.0)))
+                        nodos_robot["battery"].write_value(float(trama.get("battery", 100.0)))
+                        nodos_robot["temp_motor"].write_value(float(trama.get("temp_motor", 25.0)))
+                        nodos_robot["estado"].write_value(str(server_status))
+                    except Exception as e:
+                        print(f"Error escribiendo en OPC UA: {e}")
+                        opcua_conectado = False
+
+                contador += 1
+        except KeyboardInterrupt:
+            print("\nGateway Bridge detenido por el usuario.")
+        finally:
+            # Cerrar sockets y desconectar clientes MQTT y OPC UA
+            udp_socket.close()
+            if tcp_lector:
+                tcp_lector.close()
+            tcp_socket.close()
             if mqtt_conectado:
-                client_mqtt.publish(TOPIC_MQTT_TELEMETRIA, json.dumps(trama), qos=1)
-
-            contador += 1
-
-        # Cerrar sockets y desconectar cliente MQTT
-        udp_socket.close()
-        if tcp_lector:
-            tcp_lector.close()
-        tcp_socket.close()
-        if mqtt_conectado:
-            client_mqtt.loop_stop()
-            client_mqtt.disconnect()
-        print("Gateway Bridge cerrado")
+                client_mqtt.loop_stop()
+                client_mqtt.disconnect()
+            if opcua_conectado and client_opcua:
+                client_opcua.disconnect()
+            print("Gateway Bridge cerrado")
 
 
 # Main
-if __name__ == '__main__':
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Pasarela de integración Gateway Bridge")
     parser.add_argument("--udp-port", type=int, default=PUERTO_UDP, help="Puerto UDP de escucha")
     parser.add_argument("--tcp-port", type=int, default=PUERTO_TCP, help="Puerto TCP del servidor de control")
@@ -143,6 +184,6 @@ if __name__ == '__main__':
         tcp_port=args.tcp_port,
         num_iter=args.num_iter,
         mqtt_port=args.mqtt_port,
-        opcua_port=args.opcua_port
+        opcua_port=args.opcua_port,
     )
     bridge.start_bridge()
